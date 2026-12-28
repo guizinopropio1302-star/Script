@@ -1,0 +1,547 @@
+--[[
+=====================================================================
+  SNIPER FOR ANIMAL — Auto Farm Suite (uso privado autorizado)
+  Ambiente: Roblox / Delta Executor
+  Versão:   1.0.0
+  Autor:    (preencha)
+---------------------------------------------------------------------
+  AVISO IMPORTANTE:
+  Este script NÃO inventa nomes de RemoteEvents, objetos ou botões.
+  Toda a comunicação com o jogo passa pela tabela `GameAdapter`,
+  localizada no topo do arquivo. Preencha-a com os nomes reais
+  fornecidos pelo desenvolvedor do jogo.
+
+  Enquanto o adaptador estiver com valores `nil`, as funções
+  correspondentes apenas exibem um aviso no console e não executam
+  nenhuma ação (fail-safe).
+=====================================================================
+]]
+
+--=====================================================================
+-- 1. CONFIGURAÇÃO DO ADAPTADOR (PREENCHER COM DADOS REAIS DO JOGO)
+--=====================================================================
+--[[
+  Instruções:
+  - Substitua cada `nil` pelo nome/path real.
+  - Paths usam notação de string, ex.: "ReplicatedStorage.Remotes.Farm"
+    (o helper `resolve()` abaixo aceita "A.B.C" e devolve o Instance).
+  - Se o jogo usar ProximityPrompt/ClickDetector em vez de RemoteEvent,
+    use as chaves `*_PROMPT_PATH`.
+  - Se o jogo expõe tudo via Attributes/Value, use `*_ATTR`.
+--]]
+local GameAdapter = {
+    -- ---------- RemoteEvents / RemoteFunctions ----------
+    REMOTE_FARM_START      = nil,  -- Ex.: "ReplicatedStorage.Remotes.FarmStart"
+    REMOTE_FARM_STOP       = nil,
+    REMOTE_SELECT_STAGE    = nil,  -- Ex.: "ReplicatedStorage.Remotes.SelectStage"
+    REMOTE_CLAIM_2X        = nil,  -- Ex.: "ReplicatedStorage.Remotes.ClaimMultiplier"
+    REMOTE_GET_ANIMAL      = nil,  -- Ex.: "ReplicatedStorage.Remotes.ObtainPet"
+    REMOTE_EQUIP_BEST      = nil,  -- Ex.: "ReplicatedStorage.Remotes.EquipBest"
+    REMOTE_SELL_ALL        = nil,  -- Ex.: "ReplicatedStorage.Remotes.SellAll"
+
+    -- ---------- Paths de objetos no Workspace ----------
+    DUMMY_PATHS            = {},   -- Ex.: {"Workspace.Stage1.Dummy"} ou nomes por stage
+    STAGE_FOLDER_PATH      = nil,  -- Ex.: "Workspace.Stages" (contém 18 pastas Stage1..Stage18)
+    PET_BUTTON_FOLDER_PATH = nil,  -- Ex.: "Workspace.Stages.Stage1.PetButtons"
+    MULTIPLIER_2X_BUTTON   = nil,  -- Ex.: "PlayerGui.MainUI.Multiplier2x" (ScreenGui)
+    MULTIPLIER_2X_PROMPT   = nil,  -- Alternativa: ProximityPrompt no Workspace
+
+    -- ---------- Atributos (quando o jogo usa Attributes) ----------
+    ATTR_CURRENT_STAGE     = nil,  -- Ex.: "CurrentStage"
+    ATTR_HAS_2X            = nil,  -- Ex.: "HasMultiplier2x"
+
+    -- ---------- Identificação de pets ----------
+    -- Função que recebe um Model/Tool de pet e devolve um número (poder/raridade).
+    -- O adaptador padrão usa Attributes("Power") ou o nome do pet como fallback.
+    PET_POWER_RESOLVER = function(petInstance)
+        -- Tenta Attributes primeiro
+        local ok, val = pcall(function()
+            return petInstance:GetAttribute("Power")
+        end)
+        if ok and type(val) == "number" then return val end
+        -- Fallback: nome do pet como string (comparação alfabética)
+        return petInstance.Name or ""
+    end,
+
+    -- Função que recebe a pasta de pets do inventário do player.
+    -- Devolve uma lista de Instances (os pets).
+    INVENTORY_RESOLVER = function(player)
+        -- Ex.: return player:WaitForChild("Inventory"):GetChildren()
+        return {}
+    end,
+
+    -- Função que devolve a lista de animais disponíveis na stage atual.
+    AVAILABLE_ANIMALS_RESOLVER = function(stageIndex)
+        -- Ex.: return Workspace.Stages["Stage"..stageIndex].PetButtons:GetChildren()
+        return {}
+    end,
+}
+
+--=====================================================================
+-- 2. UTILITÁRIOS
+--=====================================================================
+local Players           = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Workspace         = game:GetService("Workspace")
+local RunService        = game:GetService("RunService")
+local UserInputService  = game:GetService("UserInputService")
+local TweenService      = game:GetService("TweenService")
+local VirtualUser       = game:GetService("VirtualUser")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui   = LocalPlayer:WaitForChild("PlayerGui")
+
+-- Resolve um path "A.B.C" em um Instance (retorna nil se não existir)
+local function resolve(path)
+    if type(path) ~= "string" or path == "" then return nil end
+    local parts = string.split(path, ".")
+    local root = ({Workspace = Workspace,
+                   ReplicatedStorage = ReplicatedStorage,
+                   Players = Players,
+                   PlayerGui = PlayerGui,
+                   game = game})[parts[1]]
+    if not root then return nil end
+    local cur = root
+    for i = 2, #parts do
+        cur = cur:FindFirstChild(parts[i])
+        if not cur then return nil end
+    end
+    return cur
+end
+
+-- Obtém um RemoteEvent/RemoteFunction pelo path do adaptador
+local function getRemote(path)
+    local inst = resolve(path)
+    if not inst then return nil end
+    if inst:IsA("RemoteEvent") or inst:IsA("RemoteFunction") or inst:IsA("BindableEvent") then
+        return inst
+    end
+    return nil
+end
+
+-- Log seguro (não derruba o script)
+local function log(fmt, ...)
+    pcall(function()
+        print(string.format("[SFA] " .. fmt, ...))
+    end)
+end
+
+-- Mostra toast visual no HUD
+local function toast(message)
+    pcall(function()
+        local gui = PlayerGui:FindFirstChild("SFA_Suite_Toast")
+        if not gui then
+            gui = Instance.new("ScreenGui")
+            gui.Name = "SFA_Suite_Toast"
+            gui.ResetOnSpawn = false
+            gui.DisplayOrder = 999
+            gui.Parent = PlayerGui
+            local lbl = Instance.new("TextLabel")
+            lbl.Name = "Label"
+            lbl.Size = UDim2.new(0, 280, 0, 40)
+            lbl.Position = UDim2.new(0.5, -140, 0, 20)
+            lbl.BackgroundColor3 = Color3.fromRGB(25, 25, 30)
+            lbl.BackgroundTransparency = 0.1
+            lbl.TextColor3 = Color3.fromRGB(255, 255, 255)
+            lbl.TextScaled = true
+            lbl.Font = Enum.Font.GothamMedium
+            lbl.Text = ""
+            lbl.Visible = false
+            lbl.Parent = gui
+            local corner = Instance.new("UICorner")
+            corner.CornerRadius = UDim.new(0, 8)
+            corner.Parent = lbl
+        end
+        local lbl = gui:FindFirstChild("Label")
+        if lbl then
+            lbl.Text = tostring(message)
+            lbl.Visible = true
+            task.delay(2.5, function()
+                if lbl and lbl.Parent then lbl.Visible = false end
+            end)
+        end
+    end)
+end
+
+--=====================================================================
+-- 3. ESTADO GLOBAL
+--=====================================================================
+local State = {
+    AutoFarm     = false,
+    AutoAnimal   = false,
+    EquipBest    = false,
+    SelectedStage = 1,   -- 1..18
+    Running      = true,
+}
+
+-- Lista de pets que o player possui (cache leve, atualizada por evento)
+local PetCache = {
+    inventory = {},
+    lastScan  = 0,
+}
+
+--=====================================================================
+-- 4. LÓGICA DE JOGO (usa GameAdapter)
+--=====================================================================
+
+-- Move o personagem até o manequim da stage atual.
+-- Usa Humanoid:MoveTo (método nativo do Roblox, não inventado).
+local function moveToDummy()
+    local dummy = nil
+    -- 1) Tenta via STAGE_FOLDER_PATH + índice
+    if GameAdapter.STAGE_FOLDER_PATH then
+        local folder = resolve(GameAdapter.STAGE_FOLDER_PATH)
+        if folder then
+            local stage = folder:FindFirstChild("Stage" .. State.SelectedStage)
+                      or folder:FindFirstChild(tostring(State.SelectedStage))
+            if stage then
+                dummy = stage:FindFirstChildOfClass("Model")
+                    or stage:FindFirstChild("Dummy", true)
+            end
+        end
+    end
+    -- 2) Tenta via DUMMY_PATHS (lista)
+    if not dummy and #GameAdapter.DUMMY_PATHS > 0 then
+        local p = GameAdapter.DUMMY_PATHS[State.SelectedStage]
+        if p then dummy = resolve(p) end
+    end
+    if not dummy then
+        log("Manequim da stage %d não encontrado (configure STAGE_FOLDER_PATH/DUMMY_PATHS).", State.SelectedStage)
+        return false
+    end
+
+    local char = LocalPlayer.Character
+    local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+    local hum  = char and char:FindFirstChildOfClass("Humanoid")
+    if not hrp or not hum then return false end
+
+    -- Move até a posição do dummy
+    local targetPos = dummy:IsA("BasePart") and dummy.Position
+                      or dummy:GetPivot().Position
+    hum:MoveTo(targetPos)
+
+    -- Para quando estiver perto (evita jitter)
+    local conn
+    conn = RunService.Heartbeat:Connect(function()
+        if not State.AutoFarm or not State.Running then
+            if conn then conn:Disconnect() end
+            return
+        end
+        local c = LocalPlayer.Character
+        local r = c and c:FindFirstChild("HumanoidRootPart")
+        if not r then return end
+        if (r.Position - targetPos).Magnitude < 4 then
+            hum:MoveTo(r.Position) -- para
+            if conn then conn:Disconnect() end
+        end
+    end)
+    return true
+end
+
+-- Detecta e aciona o botão 2x quando disponível.
+local function tryClaim2x()
+    -- 1) Via ScreenGui
+    if GameAdapter.MULTIPLIER_2X_BUTTON then
+        local btn = resolve(GameAdapter.MULTIPLIER_2X_BUTTON)
+        if btn and btn:IsA("GuiButton") and btn.Visible and btn.Active then
+            local ok = pcall(function() btn:Activate() end)
+            if not ok then
+                -- Fallback: VirtualUser (executores suportam)
+                pcall(function() VirtualUser:ClickButton1(btn.AbsolutePosition + btn.AbsoluteSize/2) end)
+            end
+            log("2x acionado via botão GUI.")
+            return true
+        end
+    end
+    -- 2) Via RemoteEvent
+    if GameAdapter.REMOTE_CLAIM_2X then
+        local re = getRemote(GameAdapter.REMOTE_CLAIM_2X)
+        if re and re:IsA("RemoteEvent") then
+            pcall(function() re:FireServer() end)
+            log("2x acionado via RemoteEvent.")
+            return true
+        end
+    end
+    -- 3) Via ProximityPrompt
+    if GameAdapter.MULTIPLIER_2X_PROMPT then
+        local pp = resolve(GameAdapter.MULTIPLIER_2X_PROMPT)
+        if pp and pp:IsA("ProximityPrompt") then
+            pcall(function() pp:InputHoldBegin(); task.wait(0.1); pp:InputHoldEnd() end)
+            return true
+        end
+    end
+    return false
+end
+
+-- Seleciona a stage no jogo (via RemoteFunction/Event ou atributo).
+local function selectStage(idx)
+    if type(idx) ~= "number" or idx < 1 or idx > 18 then
+        return false, "Índice inválido (1..18)"
+    end
+    State.SelectedStage = idx
+
+    local re = GameAdapter.REMOTE_SELECT_STAGE and getRemote(GameAdapter.REMOTE_SELECT_STAGE)
+    if re then
+        pcall(function()
+            if re:IsA("RemoteFunction") then
+                re:InvokeServer(idx)
+            else
+                re:FireServer(idx)
+            end
+        end)
+        log("Stage %d selecionada via Remote.", idx)
+        return true
+    end
+    -- Sem remote: tenta via atributo (se o dev expôs)
+    if GameAdapter.ATTR_CURRENT_STAGE then
+        pcall(function()
+            LocalPlayer:SetAttribute(GameAdapter.ATTR_CURRENT_STAGE, idx)
+        end)
+        return true
+    end
+    log("Não foi possível selecionar stage %d (configure REMOTE_SELECT_STAGE).", idx)
+    return false, "Adapter incompleto"
+end
+
+-- Retorna o "melhor" pet disponível na stage atual.
+-- Usa AVAILABLE_ANIMALS_RESOLVER + PET_POWER_RESOLVER.
+local function getBestAvailableAnimal()
+    local ok, list = pcall(GameAdapter.AVAILABLE_ANIMALS_RESOLVER, State.SelectedStage)
+    if not ok or type(list) ~= "table" or #list == 0 then
+        return nil
+    end
+    local best, bestPower = nil, nil
+    for _, pet in ipairs(list) do
+        if typeof(pet) == "Instance" then
+            local ok2, p = pcall(GameAdapter.PET_POWER_RESOLVER, pet)
+            if ok2 and p ~= nil then
+                if bestPower == nil or p > bestPower then
+                    best, bestPower = pet, p
+                end
+            end
+        end
+    end
+    return best, bestPower
+end
+
+-- Obtém o melhor animal da stage (via RemoteFunction/Event ou clique direto).
+local function obtainAnimal(petInstance)
+    if not petInstance then return false end
+
+    -- 1) Via RemoteFunction/Event
+    if GameAdapter.REMOTE_GET_ANIMAL then
+        local re = getRemote(GameAdapter.REMOTE_GET_ANIMAL)
+        if re then
+            local ok = pcall(function()
+                if re:IsA("RemoteFunction") then
+                    re:InvokeServer(petInstance:GetFullName())
+                else
+                    re:FireServer(petInstance)
+                end
+            end)
+            if ok then return true end
+        end
+    end
+
+    -- 2) Via ProximityPrompt/ClickDetector no próprio pet
+    local pp = petInstance:FindFirstChildOfClass("ProximityPrompt")
+    if pp then
+        pcall(function() pp:InputHoldBegin(); task.wait(0.1); pp:InputHoldEnd() end)
+        return true
+    end
+    local cd = petInstance:FindFirstChildOfClass("ClickDetector")
+    if cd then
+        pcall(function() cd:FireClick() end)
+        return true
+    end
+    log("Não foi possível obter o animal (configure REMOTE_GET_ANIMAL ou prompt/click).")
+    return false
+end
+
+-- Equipa os melhores pets do inventário.
+local function equipBest()
+    -- 1) Tenta via RemoteFunction/Event (mais confiável)
+    if GameAdapter.REMOTE_EQUIP_BEST then
+        local re = getRemote(GameAdapter.REMOTE_EQUIP_BEST)
+        if re then
+            local ok = pcall(function()
+                if re:IsA("RemoteFunction") then
+                    re:InvokeServer()
+                else
+                    re:FireServer()
+                end
+            end)
+            if ok then return true end
+        end
+    end
+    -- 2) Fallback: resolve inventário e clica nos pets ordenados por poder
+    local ok, inv = pcall(GameAdapter.INVENTORY_RESOLVER, LocalPlayer)
+    if not ok or type(inv) ~= "table" or #inv == 0 then
+        return false
+    end
+    table.sort(inv, function(a, b)
+        local pa = select(2, pcall(GameAdapter.PET_POWER_RESOLVER, a)) or ""
+        local pb = select(2, pcall(GameAdapter.PET_POWER_RESOLVER, b)) or ""
+        return tostring(pa) > tostring(pb)
+    end)
+    local equipped = 0
+    for _, pet in ipairs(inv) do
+        local btn = pet:FindFirstChildOfClass("GuiButton")
+                 or pet:FindFirstChildOfClass("TextButton")
+        if btn then
+            pcall(function() btn:Activate() end)
+            equipped = equipped + 1
+            if equipped >= 3 then break end -- limite de segurança
+        end
+    end
+    return equipped > 0
+end
+
+-- Vende todos os pets vendáveis.
+local function sellAll()
+    -- 1) RemoteEvent/Function
+    if GameAdapter.REMOTE_SELL_ALL then
+        local re = getRemote(GameAdapter.REMOTE_SELL_ALL)
+        if re then
+            local ok = pcall(function()
+                if re:IsA("RemoteFunction") then
+                    re:InvokeServer()
+                else
+                    re:FireServer()
+                end
+            end)
+            if ok then
+                toast("✔ Sell All executado")
+                return true
+            end
+        end
+    end
+    toast("⚠ Configure REMOTE_SELL_ALL no adaptador")
+    return false
+end
+
+--=====================================================================
+-- 5. LOOPS DE AUTOMAÇÃO (leves, com task.wait, sem travar)
+--=====================================================================
+
+-- Loop do Auto Farm
+local function autoFarmLoop()
+    task.spawn(function()
+        while State.Running do
+            if State.AutoFarm then
+                pcall(function()
+                    -- 1) Garante stage selecionada
+                    local reStage = GameAdapter.REMOTE_SELECT_STAGE and getRemote(GameAdapter.REMOTE_SELECT_STAGE)
+                    if reStage then
+                        pcall(function() reStage:FireServer(State.SelectedStage) end)
+                    end
+                    -- 2) Vai até o manequim
+                    moveToDummy()
+                    -- 3) Tenta 2x
+                    tryClaim2x()
+                    -- 4) Executa ação de farm (se houver remote)
+                    if GameAdapter.REMOTE_FARM_START then
+                        local reFarm = getRemote(GameAdapter.REMOTE_FARM_START)
+                        if reFarm then
+                            pcall(function()
+                                if reFarm:IsA("RemoteFunction") then
+                                    reFarm:InvokeServer(State.SelectedStage)
+                                else
+                                    reFarm:FireServer(State.SelectedStage)
+                                end
+                            end)
+                        end
+                    end
+                end)
+            end
+            task.wait(0.5) -- meio segundo é suficiente e leve
+        end
+    end)
+end
+
+-- Loop do Auto Animal
+local function autoAnimalLoop()
+    task.spawn(function()
+        while State.Running do
+            if State.AutoAnimal then
+                pcall(function()
+                    local pet = getBestAvailableAnimal()
+                    if pet then
+                        obtainAnimal(pet)
+                    end
+                end)
+            end
+            task.wait(1.0)
+        end
+    end)
+end
+
+-- Loop do Equip Best
+local function equipBestLoop()
+    task.spawn(function()
+        while State.Running do
+            if State.EquipBest then
+                pcall(function()
+                    equipBest()
+                end)
+            end
+            task.wait(2.0)
+        end
+    end)
+end
+
+--=====================================================================
+-- 6. INTERFACE GRÁFICA (moderna, mobile-friendly)
+--=====================================================================
+local function buildGUI()
+    -- ScreenGui principal
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "SFA_Suite"
+    gui.ResetOnSpawn = false
+    gui.DisplayOrder = 100
+    gui.IgnoreGuiInset = true
+    gui.Parent = PlayerGui
+
+    -- Janela
+    local win = Instance.new("Frame")
+    win.Name = "Window"
+    win.Size = UDim2.new(0, 420, 0, 500)
+    win.Position = UDim2.new(0.5, -210, 0.5, -250)
+    win.BackgroundColor3 = Color3.fromRGB(22, 22, 28)
+    win.BorderSizePixel = 0
+    win.Active = true
+    win.Draggable = true
+    win.Parent = gui
+    Instance.new("UICorner", win).CornerRadius = UDim.new(0, 12)
+
+    -- Barra de título
+    local title = Instance.new("Frame")
+    title.Name = "Title"
+    title.Size = UDim2.new(1, 0, 0, 44)
+    title.BackgroundColor3 = Color3.fromRGB(32, 32, 40)
+    title.BorderSizePixel = 0
+    title.Parent = win
+    local tc = Instance.new("UICorner", title); tc.CornerRadius = UDim.new(0, 12)
+
+    local titleLbl = Instance.new("TextLabel")
+    titleLbl.Size = UDim2.new(1, -100, 1, 0)
+    titleLbl.Position = UDim2.new(0, 12, 0, 0)
+    titleLbl.BackgroundTransparency = 1
+    titleLbl.Text = "Sniper for Animal • Suite"
+    titleLbl.TextColor3 = Color3.fromRGB(240, 240, 245)
+    titleLbl.Font = Enum.Font.GothamBold
+    titleLbl.TextSize = 16
+    titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+    titleLbl.Parent = title
+
+    -- Botão minimizar
+    local minBtn = Instance.new("TextButton")
+    minBtn.Size = UDim2.new(0, 32, 0, 32)
+    minBtn.Position = UDim2.new(1, -76, 0.5, -16)
+    minBtn.BackgroundColor3 = Color3.fromRGB(60, 60, 72)
+    minBtn.Text = "–"
+    minBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    minBtn.Font = Enum.Font.GothamBold
+    minBtn.TextSize = 20
+    minBtn.Parent = title
+    Instance.ne
